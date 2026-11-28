@@ -29,7 +29,7 @@ const UP_HOST = process.env.ZEN_UP_HOST || 'opencode.ai';
 const UP_PORT = 443;
 const SOCKS_HOST = '127.0.0.1';
 const SOCKS_PORT = parseInt(process.env.ZEN_WARP_SOCKS_PORT || '40000', 10);
-const MAX_RETRIES = parseInt(process.env.ZEN_RETRY_MAX || '6', 10);
+const MAX_RETRIES = parseInt(process.env.ZEN_RETRY_MAX || '8', 10);
 const ROTATE = path.join(__dirname, 'zen_rotate.py');
 const QUOTA_RE = /Free usage limit|FreeTierError|Free usage exceeded/i;
 
@@ -130,12 +130,24 @@ function handle(req, res) {
         headers, agent, timeout: 300000,
       }, (upRes) => {
         const sc = upRes.statusCode || 0;
-        if (sc === 429) { upRes.resume(); return retry(); }
+        if (sc === 429) {
+          const b = [];
+          upRes.on('data', (c) => b.push(c));
+          upRes.on('end', () => { log(`  resposta 429: ${Buffer.concat(b).toString('utf8').slice(0, 300).replace(/\s+/g, ' ')}`); retry(); });
+          return;
+        }
+        if (sc === 502 || sc === 503) {
+          const b = [];
+          upRes.on('data', (c) => b.push(c));
+          upRes.on('end', () => { log(`  resposta ${sc}: ${Buffer.concat(b).toString('utf8').slice(0, 300).replace(/\s+/g, ' ')}`); retry(); });
+          return;
+        }
         if (sc >= 400) {
           const b = [];
           upRes.on('data', (c) => b.push(c));
           upRes.on('end', () => {
             const txt = Buffer.concat(b).toString('utf8');
+            log(`  resposta ${sc}: ${txt.slice(0, 300).replace(/\s+/g, ' ')}`);
             if (QUOTA_RE.test(txt)) return retry();
             const h = Object.assign({}, upRes.headers);
             delete h['transfer-encoding'];
@@ -160,8 +172,9 @@ function handle(req, res) {
 
     const retry = () => {
       if (attempt > MAX_RETRIES) { log(`  desisti apos ${MAX_RETRIES} tentativas em ${req.url}`); return send502(); }
-      log(`  limite em ${req.method} ${req.url} -> gira WARP (tentativa ${attempt})`);
-      rotate(tryOnce);
+      const waitMs = Math.min(45000, 10000 * attempt);
+      log(`  limite em ${req.method} ${req.url} -> espera ${Math.round(waitMs / 1000)}s + gira WARP (tentativa ${attempt})`);
+      setTimeout(() => rotate(tryOnce), waitMs);
     };
 
     tryOnce();

@@ -77,28 +77,37 @@ def main() -> int:
         rc, out = run(cmd)
         if rc != 0 and "already" not in out.lower() and "deleted" not in out.lower():
             last_rc = rc
-    time.sleep(2.0)
 
     host, _, port = SOCKS.partition(":")
     port = int(port or 40000)
-    if port_open(host, port):
-        # IP de saida efetivo (best-effort) para log.
-        try:
-            r = subprocess.run(
-                ["curl", "-s", "--max-time", "15", "--socks5-hostname", SOCKS,
-                 "https://api.cloudflare.com/cdn-cgi/trace"],
-                capture_output=True, text=True)
-            for line in r.stdout.splitlines():
-                if line.startswith("ip="):
-                    sys.stderr.write(f"zen_rotate: egress {line}\n")
-        except Exception:
-            pass
-        print(f"socks5://{SOCKS}")
-        return 0
 
-    sys.stderr.write("zen_rotate: WARP subiu mas o SOCKS 40000 nao respondeu\n")
+    # O re-registro do WARP pode demorar bem mais que 2s. Espera o SOCKS subir
+    # (ate 15s) e re-tenta `connect` uma vez, para nao cair em "direct" a toa.
+    deadline = time.time() + 15.0
+    retried_connect = False
+    while time.time() < deadline:
+        if port_open(host, port):
+            # IP de saida efetivo (best-effort) para log.
+            try:
+                r = subprocess.run(
+                    ["curl", "-s", "--max-time", "15", "--socks5-hostname", SOCKS,
+                     "https://api.cloudflare.com/cdn-cgi/trace"],
+                    capture_output=True, text=True)
+                for line in r.stdout.splitlines():
+                    if line.startswith("ip="):
+                        sys.stderr.write(f"zen_rotate: egress {line}\n")
+            except Exception:
+                pass
+            print(f"socks5://{SOCKS}")
+            return 0
+        if not retried_connect and time.time() > deadline - 11.0:
+            run([warp, "connect"])
+            retried_connect = True
+        time.sleep(1.0)
+
+    sys.stderr.write("zen_rotate: WARP subiu mas o SOCKS 40000 nao respondeu em 15s\n")
     print("direct")
-    return 1 if last_rc else 1
+    return 1
 
 
 if __name__ == "__main__":
