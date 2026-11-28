@@ -172,9 +172,8 @@ function handle(req, res) {
 
     const retry = () => {
       if (attempt > MAX_RETRIES) { log(`  desisti apos ${MAX_RETRIES} tentativas em ${req.url}`); return send502(); }
-      const waitMs = Math.min(45000, 10000 * attempt);
-      log(`  limite em ${req.method} ${req.url} -> espera ${Math.round(waitMs / 1000)}s + gira WARP (tentativa ${attempt})`);
-      setTimeout(() => rotate(tryOnce), waitMs);
+      log(`  limite em ${req.method} ${req.url} -> gira WARP (tentativa ${attempt})`);
+      rotate(tryOnce);
     };
 
     tryOnce();
