@@ -215,7 +215,7 @@ function handle(req, res) {
             log(`  ${sc} em ${req.url}: ${Buffer.concat(b).toString('utf8').slice(0, 160).replace(/\s+/g, ' ')}`);
             retryWarp(String(sc));
           });
-          upRes.on('error', () => retryConn('error'));
+          upRes.on('error', () => (sc === 429 ? retryWarp('429 body err') : retryConn('error')));
           return;
         }
         if (sc >= 400) {
