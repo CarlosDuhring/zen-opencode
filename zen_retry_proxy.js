@@ -22,6 +22,8 @@ const https = require('https');
 const net = require('net');
 const tls = require('tls');
 const path = require('path');
+const os = require('os');
+const fs = require('fs');
 const { execFile } = require('child_process');
 
 const PORT = parseInt(process.argv[2] || process.env.ZEN_RETRY_PORT || '8897', 10);
@@ -32,9 +34,33 @@ const SOCKS_PORT = parseInt(process.env.ZEN_WARP_SOCKS_PORT || '40000', 10);
 const MAX_RETRIES = parseInt(process.env.ZEN_RETRY_MAX || '8', 10);
 const ROTATE = path.join(__dirname, 'zen_rotate.py');
 const QUOTA_RE = /Free usage limit|FreeTierError|Free usage exceeded/i;
+const ROT_COOLDOWN = parseInt(process.env.ZEN_ROT_COOLDOWN || '10000', 10);
+let lastRotate = 0;
 
 function log(m) {
   console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
+}
+
+// --- cheque de frescor do egress /128 (evita enviar request de /128 gasto) ---
+const SPENT_PATH = process.env.ZEN_SPENT_PATH || path.join(os.homedir(), '.local/state/zen-opencode/spent.json');
+let spentCache = { at: 0, data: {} };
+function loadSpent() {
+  const now = Date.now();
+  if (now - spentCache.at > 4000) {
+    try { spentCache.data = JSON.parse(fs.readFileSync(SPENT_PATH, 'utf8')); spentCache.at = now; } catch (_) {}
+  }
+  return spentCache.data;
+}
+function todayKey() { return new Date().toISOString().slice(0, 10); }
+function isSpentV6(v6) {
+  if (!v6) return false;
+  const day = loadSpent()[todayKey()] || [];
+  return day.indexOf('ip:' + v6) !== -1;
+}
+function getEgressV6(cb) {
+  execFile('curl', ['-s', '--max-time', '12', '--socks5-hostname', '127.0.0.1:' + SOCKS_PORT, 'https://api64.ipify.org'], { timeout: 16000 }, (_err, stdout) => {
+    cb(((stdout || '').trim()) || null);
+  });
 }
 
 // --- SOCKS5 (sem auth) CONNECT ate dest, devolve o socket TCP cru ---
@@ -119,27 +145,54 @@ function handle(req, res) {
     headers['content-length'] = body.length;
 
     let attempt = 0;
+    let rotCount = 0;
     const send502 = () => {
       try { res.writeHead(502, { 'content-type': 'text/plain' }); res.end('zen_retry_proxy: upstream falhou\n'); } catch (_) {}
+    };
+
+    const retryWarp = (why) => {
+      if (attempt > MAX_RETRIES || rotCount > 20) { log(`  desisti apos ${MAX_RETRIES} tentativas (${rotCount} giros) em ${req.url}`); return send502(); }
+      const since = Date.now() - lastRotate;
+      if (since < ROT_COOLDOWN) {
+        const wait = ROT_COOLDOWN - since;
+        log(`  ${why} em ${req.method} ${req.url}: cooldown de rotacao (${(since/1000).toFixed(1)}s) -> retry em ${(wait/1000).toFixed(1)}s`);
+        return setTimeout(() => tryOnce(), wait);
+      }
+      lastRotate = Date.now();
+      rotCount++;
+      log(`  ${why} em ${req.method} ${req.url} -> gira WARP (tentativa ${attempt})`);
+      rotate(() => {
+        getEgressV6((v6) => {
+          if (v6 && isSpentV6(v6)) {
+            log(`  egress ${v6} ja gasto -> girando de novo (giro ${rotCount})`);
+            return retryWarp('ip-gasto');
+          }
+          if (v6) log(`  egress fresco: ${v6}`);
+          tryOnce();
+        });
+      });
+    };
+    const retryConn = (why) => {
+      if (attempt > MAX_RETRIES) { log(`  desisti (${attempt} tentativas) em ${req.url}`); return send502(); }
+      log(`  ${why} em ${req.method} ${req.url} -> aguarda 3s (WARP subindo?) e re-tenta`);
+      setTimeout(() => tryOnce(), 3000);
     };
 
     const tryOnce = () => {
       attempt++;
       const upReq = https.request({
         host: UP_HOST, port: UP_PORT, path: req.url, method: req.method,
-        headers, agent, timeout: 300000,
+        headers, agent, timeout: 180000,
       }, (upRes) => {
         const sc = upRes.statusCode || 0;
-        if (sc === 429) {
+        if (sc === 429 || sc === 502 || sc === 503) {
           const b = [];
           upRes.on('data', (c) => b.push(c));
-          upRes.on('end', () => { log(`  resposta 429: ${Buffer.concat(b).toString('utf8').slice(0, 300).replace(/\s+/g, ' ')}`); retry(); });
-          return;
-        }
-        if (sc === 502 || sc === 503) {
-          const b = [];
-          upRes.on('data', (c) => b.push(c));
-          upRes.on('end', () => { log(`  resposta ${sc}: ${Buffer.concat(b).toString('utf8').slice(0, 300).replace(/\s+/g, ' ')}`); retry(); });
+          upRes.on('end', () => {
+            log(`  ${sc} em ${req.url}: ${Buffer.concat(b).toString('utf8').slice(0, 160).replace(/\s+/g, ' ')}`);
+            retryWarp(String(sc));
+          });
+          upRes.on('error', () => retryConn('error'));
           return;
         }
         if (sc >= 400) {
@@ -147,13 +200,13 @@ function handle(req, res) {
           upRes.on('data', (c) => b.push(c));
           upRes.on('end', () => {
             const txt = Buffer.concat(b).toString('utf8');
-            log(`  resposta ${sc}: ${txt.slice(0, 300).replace(/\s+/g, ' ')}`);
-            if (QUOTA_RE.test(txt)) return retry();
+            log(`  ${sc} em ${req.url}: ${txt.slice(0, 160).replace(/\s+/g, ' ')}`);
+            if (QUOTA_RE.test(txt)) return retryWarp('quota');
             const h = Object.assign({}, upRes.headers);
             delete h['transfer-encoding'];
             try { res.writeHead(sc, h); res.end(txt); } catch (_) {}
           });
-          upRes.on('error', () => retry());
+          upRes.on('error', () => retryConn('error'));
           return;
         }
         // 2xx/3xx: stream direto pro cliente
@@ -164,16 +217,10 @@ function handle(req, res) {
         upRes.pipe(res);
         upRes.on('error', () => { try { res.destroy(); } catch (_) {} });
       });
-      upReq.on('timeout', () => { try { upReq.destroy(); } catch (_) {} retry(); });
-      upReq.on('error', () => retry());
+      upReq.on('timeout', () => { try { upReq.destroy(); } catch (_) {} retryConn('timeout'); });
+      upReq.on('error', () => retryConn('conn'));
       if (body.length) upReq.write(body);
       upReq.end();
-    };
-
-    const retry = () => {
-      if (attempt > MAX_RETRIES) { log(`  desisti apos ${MAX_RETRIES} tentativas em ${req.url}`); return send502(); }
-      log(`  limite em ${req.method} ${req.url} -> gira WARP (tentativa ${attempt})`);
-      rotate(tryOnce);
     };
 
     tryOnce();
