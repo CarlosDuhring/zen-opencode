@@ -83,7 +83,7 @@ def main() -> int:
 
     # O re-registro do WARP pode demorar bem mais que 2s. Espera o SOCKS subir
     # (ate 15s) e re-tenta `connect` uma vez, para nao cair em "direct" a toa.
-    deadline = time.time() + 15.0
+    deadline = time.time() + 25.0
     retried_connect = False
     while time.time() < deadline:
         if port_open(host, port):

@@ -62,6 +62,21 @@ function getEgressV6(cb) {
     cb(((stdout || '').trim()) || null);
   });
 }
+function markSpentV6(v6) {
+  if (!v6) return;
+  try {
+    let data = {};
+    try { data = JSON.parse(fs.readFileSync(SPENT_PATH, 'utf8')); } catch (_) {}
+    const day = todayKey();
+    const arr = data[day] || (data[day] = []);
+    const key = 'ip:' + v6;
+    if (arr.indexOf(key) === -1) arr.push(key);
+    const tmp = SPENT_PATH + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 1));
+    fs.renameSync(tmp, SPENT_PATH);
+    spentCache.data = data; spentCache.at = Date.now();
+  } catch (_) {}
+}
 
 // --- SOCKS5 (sem auth) CONNECT ate dest, devolve o socket TCP cru ---
 function socksConnect(destHost, destPort, cb) {
@@ -146,11 +161,15 @@ function handle(req, res) {
 
     let attempt = 0;
     let rotCount = 0;
+    let finished = false;
     const send502 = () => {
+      if (finished) return;
+      finished = true;
       try { res.writeHead(502, { 'content-type': 'text/plain' }); res.end('zen_retry_proxy: upstream falhou\n'); } catch (_) {}
     };
 
     const retryWarp = (why) => {
+      if (finished) return;
       if (attempt > MAX_RETRIES || rotCount > 20) { log(`  desisti apos ${MAX_RETRIES} tentativas (${rotCount} giros) em ${req.url}`); return send502(); }
       const since = Date.now() - lastRotate;
       if (since < ROT_COOLDOWN) {
@@ -161,18 +180,22 @@ function handle(req, res) {
       lastRotate = Date.now();
       rotCount++;
       log(`  ${why} em ${req.method} ${req.url} -> gira WARP (tentativa ${attempt})`);
-      rotate(() => {
-        getEgressV6((v6) => {
-          if (v6 && isSpentV6(v6)) {
-            log(`  egress ${v6} ja gasto -> girando de novo (giro ${rotCount})`);
-            return retryWarp('ip-gasto');
-          }
-          if (v6) log(`  egress fresco: ${v6}`);
-          tryOnce();
+      getEgressV6((spentV6) => {
+        if (spentV6) { markSpentV6(spentV6); log(`  /128 ${spentV6} marcado como gasto`); }
+        rotate(() => {
+          getEgressV6((v6) => {
+            if (v6 && isSpentV6(v6)) {
+              log(`  egress ${v6} ja gasto -> girando de novo (giro ${rotCount})`);
+              return retryWarp('ip-gasto');
+            }
+            if (v6) log(`  egress fresco: ${v6}`);
+            tryOnce();
+          });
         });
       });
     };
     const retryConn = (why) => {
+      if (finished) return;
       if (attempt > MAX_RETRIES) { log(`  desisti (${attempt} tentativas) em ${req.url}`); return send502(); }
       log(`  ${why} em ${req.method} ${req.url} -> aguarda 3s (WARP subindo?) e re-tenta`);
       setTimeout(() => tryOnce(), 3000);
@@ -202,6 +225,7 @@ function handle(req, res) {
             const txt = Buffer.concat(b).toString('utf8');
             log(`  ${sc} em ${req.url}: ${txt.slice(0, 160).replace(/\s+/g, ' ')}`);
             if (QUOTA_RE.test(txt)) return retryWarp('quota');
+            finished = true;
             const h = Object.assign({}, upRes.headers);
             delete h['transfer-encoding'];
             try { res.writeHead(sc, h); res.end(txt); } catch (_) {}
@@ -210,6 +234,7 @@ function handle(req, res) {
           return;
         }
         // 2xx/3xx: stream direto pro cliente
+        finished = true;
         const h = Object.assign({}, upRes.headers);
         delete h['transfer-encoding'];
         delete h['content-length'];
@@ -217,8 +242,8 @@ function handle(req, res) {
         upRes.pipe(res);
         upRes.on('error', () => { try { res.destroy(); } catch (_) {} });
       });
-      upReq.on('timeout', () => { try { upReq.destroy(); } catch (_) {} retryConn('timeout'); });
-      upReq.on('error', () => retryConn('conn'));
+      upReq.on('timeout', () => { if (finished) return; try { upReq.destroy(); } catch (_) {} retryConn('timeout'); });
+      upReq.on('error', () => { if (!finished) retryConn('conn'); });
       if (body.length) upReq.write(body);
       upReq.end();
     };
