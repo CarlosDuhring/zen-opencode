@@ -54,8 +54,15 @@ function loadSpent() {
 function todayKey() { return new Date().toISOString().slice(0, 10); }
 function isSpentV6(v6) {
   if (!v6) return false;
-  const day = loadSpent()[todayKey()] || [];
-  return day.indexOf('ip:' + v6) !== -1;
+  const spent = loadSpent();
+  // checa hoje primeiro
+  const hoje = todayKey();
+  if (spent[hoje] && spent[hoje].indexOf('ip:' + v6) !== -1) return true;
+  // checa todos os dias anteriores (cumulativo)
+  for (const k of Object.keys(spent)) {
+    if (k !== hoje && spent[k] && spent[k].indexOf('ip:' + v6) !== -1) return true;
+  }
+  return false;
 }
 function getEgressV6(cb) {
   execFile('curl', ['-s', '--max-time', '12', '--socks5-hostname', '127.0.0.1:' + SOCKS_PORT, 'https://api64.ipify.org'], { timeout: 16000 }, (_err, stdout) => {
